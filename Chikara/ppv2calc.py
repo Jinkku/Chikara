@@ -8,16 +8,20 @@ Qlute/Script/Gameplay/PerformanceCalculator.cs (difficulty, pp, score, mod
 multipliers). Change both together. The server is authoritative: the client's
 numbers are only a preview.
 
-Judging model (unchanged from v2):
+Judging model:
   * Every replay line "t,col" is a key press processed on the game frame at
     song time t (whole ms). Consecutive lines with the same t are one frame.
+  * Replays with a "#Judge: 2" line use the v2 rules, older ones the legacy rules
+    (so their scores don't change).
   * Each frame, in order:
-      1. late misses: every unhit note with min(t, song_end) - note_time > MISS_LATE_MS
-      2. each press: spam check (< SPAM_COOLDOWN_MS since the last accepted press
-         in that column -> forced miss on the column's first unhit note)
+      1. late misses: every unhit note with min(t, song_end) - note_time > late
+         (legacy: late = MISS_LATE_MS; v2: late = min(MISS_LATE_MS, end of the
+         late meh window), so a note that can't be hit any more doesn't take presses)
+      2. legacy only: each press: spam check (< SPAM_COOLDOWN_MS since the last
+         accepted press in that column -> forced miss on the column's first unhit note)
       3. each accepted press is taken by the first unhit note in its column
          (note order) and judged by diff = t - note_time
-  * When the song ends, unhit notes with song_end - note_time > MISS_LATE_MS miss.
+  * When the song ends, unhit notes with song_end - note_time > late miss.
 
 pp v3 (see PP_SCORE_DESIGN.md next to this file):
   * Star rating from rate-adjusted strain (jack + density), so DT/HT change the
@@ -517,7 +521,8 @@ def calculate_ppv2(
     random_columns = header.get("Random", "") == "columns"  # newer replays: Random shuffles whole columns
     notes = map_notes if seed is None else _load_notes(osu_lines, seed, legacy_random=not random_columns)
 
-    result = _simulate(notes, presses, od, song_end)
+    judge_v2 = header.get("Judge", "") == "2"  # Replay.JudgeLine
+    result = _simulate(notes, presses, od, song_end, judge_v2)
     result.note_count = n
     result.star_rating = stars
     result.rate = rate
@@ -528,7 +533,7 @@ def calculate_ppv2(
     return result
 
 
-def _simulate(notes, presses, od, song_end) -> GameplayResult:
+def _simulate(notes, presses, od, song_end, judge_v2=False) -> GameplayResult:
     result = GameplayResult(health=MAX_HEALTH)
 
     # Judge windows (Gameplay._EnterTree): OD is truncated to int, float32 scale.
@@ -541,6 +546,8 @@ def _simulate(notes, presses, od, song_end) -> GameplayResult:
     pw = int(max(16.0, f32(PERFECT_JUDGE_MIN * scale)))
     gw = pw * 4
     mw = pw * 6
+    # Gameplay.MissLateMs: v2 misses a note once its late meh window is over
+    late_ms = min(MISS_LATE_MS, mw // 2 + 14 - NODE_SIZE) if judge_v2 else MISS_LATE_MS
 
     def add_hit(weight: int):
         result.combo += 1
@@ -593,7 +600,7 @@ def _simulate(notes, presses, od, song_end) -> GameplayResult:
 
     def miss_pass(t: int):
         nonlocal miss_ptr
-        limit = min(t, song_end) - MISS_LATE_MS   # note_time < limit -> miss
+        limit = min(t, song_end) - late_ms   # note_time < limit -> miss
         while miss_ptr < len(by_time) and notes[by_time[miss_ptr]][1] < limit:
             i = by_time[miss_ptr]
             if not hit[i]:
@@ -611,6 +618,9 @@ def _simulate(notes, presses, od, song_end) -> GameplayResult:
         miss_pass(t)
         accepted = [False] * 4
         for col in frame:
+            if judge_v2:
+                accepted[col] = True
+                continue
             lp = last_press[col]
             if lp is not None and 0 <= t - lp < SPAM_COOLDOWN_MS:
                 i = first_unhit(col)
