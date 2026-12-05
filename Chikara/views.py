@@ -1547,7 +1547,13 @@ def api(request,command,value=None):
                 response = JsonResponse({"success": False, "message": "Invalid JSON"}, status=400)
         elif command[0] == "ss":
             try:
-                replay_data = request.body.decode("utf-8")
+                # New clients send the replay compressed (text header + deflated inputs); it is stored as sent,
+                # and everything here reads the text form (ppv2calc.replay_text gives old text replays back as-is).
+                replay_bytes = request.body
+                try:
+                    replay_data = ppv2calc.replay_text(replay_bytes)
+                except Exception:
+                    return JsonResponse({"rank": 0,"points": 0,"level": 0,"score":0,"accuracy": 0,"maxcombo": 0,"rankedmap": 0,"msg": "Replay data is damaged.","error": 1})
 
                 accept=0
                 user = request.META.get("HTTP_USERNAME","")
@@ -1608,9 +1614,8 @@ def api(request,command,value=None):
                    from django.db.models import F
                    Beatmap.objects.filter(id=info.id).update(playcount=F("playcount") + 1)
                    replay_name = f"{REPLAYS}/{timezone.now().timestamp()}-{beatmapset_id}-{beatmap_id}-{user}-{mods}.qrf"
-                   replayfile = open(replay_name, "w")
-                   replayfile.write(replay_data)
-                   replayfile.close()
+                   with open(replay_name, "wb") as replayfile:
+                       replayfile.write(replay_bytes)
                    # The server re-plays the replay with the client's exact judging: counts, combo,
                    # pp and score of every submission come from here, not from the client (pp v3).
                    try:
@@ -1889,8 +1894,13 @@ def api(request,command,value=None):
             path = os.path.realpath(os.path.join(storage_root, sc["replay_path"].lstrip("/")))
             if not path.startswith(os.path.realpath(REPLAYS) + os.sep) or not os.path.isfile(path):
                 return JsonResponse({"error": 1, "reason": "Replay file is missing."}, status=404)
-            with open(path, encoding="utf-8", errors="replace") as f:
-                resp = HttpResponse(f.read(), content_type="text/plain; charset=utf-8")
+            with open(path, "rb") as f:
+                data = f.read()
+            # The game says "Qrf: 2" when it reads compressed replays; the website and older games get text.
+            if request.META.get("HTTP_QRF", "").strip() == "2" or not ppv2calc.is_compressed_replay(data):
+                resp = HttpResponse(data, content_type="application/octet-stream" if ppv2calc.is_compressed_replay(data) else "text/plain; charset=utf-8")
+            else:
+                resp = HttpResponse(ppv2calc.replay_text(data), content_type="text/plain; charset=utf-8")
             resp["Content-Disposition"] = f'attachment; filename="{int(command[1])}.qrf"'
             return resp
         elif command[0]=='createroom' and 0 != 0:
