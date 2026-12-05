@@ -40,6 +40,8 @@ Score:
 import math
 import re
 import statistics
+import struct
+import zlib
 from dataclasses import dataclass, field
 
 PP_VERSION = 3
@@ -442,13 +444,143 @@ def _load_notes(lines: list[str], random_seed, legacy_random: bool = True):
     return notes
 
 
+# ---------------------------------------------------------------------------
+# Compressed replays (mirror of Qlute/Script/Gameplay/Replay/ReplayCodec.cs)
+# ---------------------------------------------------------------------------
+# A compressed .qrf is the usual "#Key: value" text header, a "#Data: qz1" line, then
+# the inputs as a raw deflate stream. Files without that line are the old text replays.
+
+REPLAY_DATA_LINE = b"#Data: qz1"
+
+
+def replay_data_start(data: bytes):
+    """(header_end, data_start) of a replay file; data_start is None for an old text replay."""
+    p = 3 if data.startswith(b"\xef\xbb\xbf") else 0
+    while p < len(data) and data[p:p + 1] == b"#":
+        nl = data.find(b"\n", p)
+        end = len(data) if nl < 0 else nl
+        if data[p:end].rstrip(b"\r") == REPLAY_DATA_LINE:
+            return p, (len(data) if nl < 0 else nl + 1)
+        if nl < 0:
+            return len(data), None
+        p = nl + 1
+    return p, None
+
+
+def is_compressed_replay(data: bytes) -> bool:
+    return replay_data_start(data)[1] is not None
+
+
+def _f32_from_bits(bits: int) -> float:
+    return struct.unpack("<f", struct.pack("<i", bits))[0]
+
+
+def _f32_str(v: float) -> str:
+    """Shortest text that reads back as the same float32 (like C#'s float.ToString("R"))."""
+    if v == int(v) and abs(v) < 1e9:
+        return str(int(v))
+    for digits in range(1, 10):
+        s = f"{v:.{digits}g}"
+        if struct.unpack("<f", struct.pack("<f", float(s)))[0] == v:
+            return s
+    return repr(v)
+
+
+def _tenths_str(t: int) -> str:
+    """C#'s float.ToString("0.#") of t / 10."""
+    sign = "-" if t < 0 else ""
+    a = abs(t)
+    return f"{sign}{a // 10}" if a % 10 == 0 else f"{sign}{a // 10}.{a % 10}"
+
+
+def decode_replay_inputs(payload: bytes):
+    """The input lines of a compressed replay, as the old text format wrote them ("t,col" for Mania)."""
+    raw = zlib.decompressobj(-15).decompress(payload)
+    pos = 0
+
+    def read() -> int:
+        nonlocal pos
+        v = shift = 0
+        while True:
+            if pos >= len(raw):
+                raise ValueError("Replay data is cut short.")
+            b = raw[pos]
+            pos += 1
+            v |= (b & 0x7F) << shift
+            if b < 0x80:
+                return v
+            shift += 7
+            if shift > 63:
+                raise ValueError("Replay data is damaged (varint).")
+
+    def unzig(v: int) -> int:
+        return (v >> 1) ^ -(v & 1)
+
+    if read() != 1:
+        raise ValueError("Unknown replay data version.")
+    precise = read() & 1
+    n = read()
+    if n > 50_000_000:
+        raise ValueError("Replay data is damaged (input count).")
+    tags = [read() for _ in range(n)]
+    codes = [unzig(t >> 1) for t in tags]
+    has_pos = [t & 1 for t in tags]
+    deltas = [unzig(read()) for _ in range(n)]
+    if not precise:
+        lines, t = [], 0
+        for code, d in zip(codes, deltas):
+            t += d
+            lines.append(f"{t},{code}")
+        return lines
+
+    lines = [None] * n
+    times = [0.0] * n
+    prev_bits = prev_cursor = 0
+    for i, (code, d) in enumerate(zip(codes, deltas)):
+        if code == -3:
+            prev_cursor += d
+            times[i] = prev_cursor
+        else:
+            prev_bits += d
+            times[i] = _f32_from_bits(prev_bits)
+    px = py = 0
+    for i in range(n):
+        if codes[i] == -3:
+            continue
+        line = f"{_f32_str(times[i])},{codes[i]}"
+        if has_pos[i]:
+            px += unzig(read())
+            py += unzig(read())
+            line += f",{_f32_str(_f32_from_bits(px))},{_f32_str(_f32_from_bits(py))}"
+        lines[i] = line
+    cx = cy = cdx = cdy = 0
+    for i in range(n):
+        if codes[i] != -3:
+            continue
+        cdx += unzig(read())
+        cdy += unzig(read())
+        cx += cdx
+        cy += cdy
+        lines[i] = f"{times[i]},-3,{_tenths_str(cx)},{_tenths_str(cy)}"
+    return lines
+
+
+def replay_text(data: bytes) -> str:
+    """A replay file's text, compressed or not (compressed ones come back in the old text format)."""
+    header_end, start = replay_data_start(data)
+    if start is None:
+        return data.decode("utf-8-sig", errors="replace")
+    header = data[:header_end].decode("utf-8-sig", errors="replace")
+    return header + "".join(line + "\n" for line in decode_replay_inputs(data[start:]))
+
+
 def _read_lines(path_or_lines):
     if isinstance(path_or_lines, (list, tuple)):
         return list(path_or_lines)
     if hasattr(path_or_lines, "readlines"):
         return path_or_lines.readlines()
-    with open(path_or_lines, encoding="utf-8-sig", errors="replace") as f:
-        return f.read().split("\n")
+    with open(path_or_lines, "rb") as f:
+        return replay_text(f.read()).split("\n")  # charts and old replays are plain text
 
 
 def _parse_replay(lines: list[str]):
